@@ -14,15 +14,23 @@ let isPreviewPlaying = false;
 let previewTimeout = null;
 let triggerSnoozeMinutes = defaultSnoozeMinutes;
 let lastKnownDay = new Date().getDate();
-const triggeredAlarmIdsThisMinute = new Set();
+const MAX_ALARM_CATCHUP_MS = 15 * 60 * 1000;
+const appStartTimeMs = Date.now();
+const triggeredAlarmKeys = new Set();
+let tickerWorker = null;
+let lastTickRunAtMs = 0;
+let isChimeRinging = false;
+let activeChimeSound = "chime";
+let lastChimePlayedAtMs = 0;
 
 document.addEventListener("DOMContentLoaded", () => {
   initClock();
   initViewSwitcher();
   updateDefaultSnoozeDisplay();
   initSoundSettings();
+  initAudioUnlockListeners();
   loadAlarms();
-  setInterval(tick, 1000);
+  startBackgroundTicker();
 
   const addBtn = document.getElementById("openAddModalBtn");
   if (addBtn) {
@@ -121,6 +129,7 @@ function loadAlarms() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     alarms = (raw ? JSON.parse(raw) : []).map(normalizeAlarm);
+    alarms.forEach((a) => syncAlarmTriggerEligibility(a, appStartTimeMs));
   } catch (err) {
     console.error("Failed to load cues from localStorage:", err);
     alarms = [];
@@ -155,9 +164,102 @@ function updateClock() {
   // Detect midnight boundary (new calendar day)
   if (now.getDate() !== lastKnownDay) {
     lastKnownDay = now.getDate();
-    triggeredAlarmIdsThisMinute.clear();
+    triggeredAlarmKeys.clear();
     // Fresh slate for the new day
     renderAlarms();
+  }
+}
+
+// Reliable Alarm Trigger Tracking & Unthrottled Background Ticker
+function getTodayDateKey(dateObj = new Date()) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const d = String(dateObj.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getAlarmTargetMsToday(alarm, refDate = new Date()) {
+  const ringTime = alarm.alert_time || alarm.time;
+  const [aHours, aMins] = ringTime.split(":").map(Number);
+  const target = new Date(refDate);
+  target.setHours(aHours, aMins, 0, 0);
+  return target.getTime();
+}
+
+function getAlarmTriggerKey(alarm, refDate = new Date()) {
+  const ringTime = alarm.alert_time || alarm.time;
+  return `${getTodayDateKey(refDate)}|${alarm.id}|${ringTime}`;
+}
+
+function clearAlarmTriggerKeys(alarmId) {
+  const needle = `|${alarmId}|`;
+  for (const key of Array.from(triggeredAlarmKeys)) {
+    if (key.includes(needle)) {
+      triggeredAlarmKeys.delete(key);
+    }
+  }
+}
+
+function syncAlarmTriggerEligibility(alarm, cutoffMs = Date.now()) {
+  clearAlarmTriggerKeys(alarm.id);
+  const now = new Date();
+  if (getAlarmTargetMsToday(alarm, now) < cutoffMs) {
+    triggeredAlarmKeys.add(getAlarmTriggerKey(alarm, now));
+  }
+}
+
+function startBackgroundTicker() {
+  if (typeof Worker !== "undefined" && typeof Blob !== "undefined" && typeof URL !== "undefined") {
+    try {
+      const blob = new Blob(["setInterval(function(){postMessage('tick');}, 1000);"], {
+        type: "application/javascript",
+      });
+      const workerUrl = URL.createObjectURL(blob);
+      tickerWorker = new Worker(workerUrl);
+      tickerWorker.onmessage = () => {
+        updateClock();
+        tick();
+      };
+    } catch (e) {
+      console.warn("Web Worker ticker unavailable, falling back to main-thread timer:", e);
+    }
+  }
+
+  // Fallback main-thread timer (runs tick if worker is unavailable or delayed)
+  setInterval(() => {
+    if (!tickerWorker || Date.now() - lastTickRunAtMs > 1500) {
+      tick();
+    }
+  }, 1000);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      unlockAudioContext();
+      updateClock();
+      tick();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    updateClock();
+    tick();
+  });
+}
+
+function initAudioUnlockListeners() {
+  const unlock = () => unlockAudioContext();
+  document.addEventListener("pointerdown", unlock, { passive: true });
+  document.addEventListener("keydown", unlock, { passive: true });
+}
+
+function unlockAudioContext() {
+  try {
+    const ctx = getAudioContext();
+    if (ctx.state === "suspended" || ctx.state === "interrupted") {
+      ctx.resume().catch(() => {});
+    }
+  } catch (e) {
+    // Ignore before user gesture support
   }
 }
 
@@ -220,31 +322,41 @@ function formatCountdown(diffMs) {
   return `${pad(hrs)}h ${pad(mins)}m ${pad(secs)}s`;
 }
 
-// Tick function running every second
+// Tick function running every second (immune to skipped :00 seconds & background timer drift)
 function tick() {
   const now = new Date();
+  const nowMs = now.getTime();
+  lastTickRunAtMs = nowMs;
 
-  // Clear triggered set once minute changes
-  if (now.getSeconds() === 0) {
-    triggeredAlarmIdsThisMinute.clear();
-  }
-
-  // Check if any cue should trigger today
+  // Check if any cue has reached or crossed its target time today
   alarms.forEach((alarm) => {
-    if (!alarm.is_enabled) return;
+    const triggerKey = getAlarmTriggerKey(alarm, now);
+    if (triggeredAlarmKeys.has(triggerKey)) return;
 
-    const ringTime = alarm.alert_time || alarm.time;
-    const [aHours, aMins] = ringTime.split(":").map(Number);
-    if (
-      now.getHours() === aHours &&
-      now.getMinutes() === aMins &&
-      now.getSeconds() === 0 &&
-      !triggeredAlarmIdsThisMinute.has(alarm.id)
-    ) {
-      triggeredAlarmIdsThisMinute.add(alarm.id);
+    const targetMs = getAlarmTargetMsToday(alarm, now);
+    if (nowMs < targetMs) return;
+
+    const elapsedMs = nowMs - targetMs;
+    if (!alarm.is_enabled) {
+      if (elapsedMs >= 60 * 1000) {
+        triggeredAlarmKeys.add(triggerKey);
+      }
+      return;
+    }
+
+    triggeredAlarmKeys.add(triggerKey);
+    if (elapsedMs <= MAX_ALARM_CATCHUP_MS) {
       triggerAlarm(alarm);
     }
   });
+
+  // Backup heartbeat so active ringing chime never stalls if main-thread setInterval is throttled
+  if (isChimeRinging) {
+    const loopMs = activeChimeSound === "pulse" ? 1300 : 1400;
+    if (nowMs - lastChimePlayedAtMs >= loopMs + 250) {
+      playSingleSound(activeChimeSound);
+    }
+  }
 
   // Re-render countdowns and maintain closest-first sorted order
   renderAlarms();
@@ -614,6 +726,15 @@ function updateLeadPreview() {
 // Form Submission (Add or Edit with LocalStorage)
 function handleAlarmSubmit(e) {
   e.preventDefault();
+  unlockAudioContext();
+  if ("Notification" in window && Notification.permission === "default") {
+    try {
+      const perm = Notification.requestPermission();
+      if (perm && typeof perm.catch === "function") perm.catch(() => {});
+    } catch (err) {
+      // Ignore legacy Notification API quirks
+    }
+  }
   const id = document.getElementById("alarmId").value;
   const time = document.getElementById("alarmTime").value;
   const title = document.getElementById("alarmTitle").value;
@@ -657,6 +778,7 @@ function handleAlarmSubmit(e) {
       alarms[idx].sound = sound;
       alarms[idx].is_enabled = is_enabled;
       alarms[idx].updated_at = new Date().toISOString();
+      syncAlarmTriggerEligibility(alarms[idx], Date.now());
     }
   } else {
     // Create new
@@ -673,6 +795,7 @@ function handleAlarmSubmit(e) {
       updated_at: new Date().toISOString()
     };
     alarms.push(newCue);
+    syncAlarmTriggerEligibility(newCue, Date.now());
   }
 
   saveAlarms();
@@ -686,6 +809,9 @@ function handleToggleAlarm(alarmId) {
   if (idx !== -1) {
     alarms[idx].is_enabled = !alarms[idx].is_enabled;
     alarms[idx].updated_at = new Date().toISOString();
+    if (alarms[idx].is_enabled) {
+      syncAlarmTriggerEligibility(alarms[idx], Date.now());
+    }
     saveAlarms();
     renderAlarms();
   }
@@ -760,12 +886,12 @@ function adjustTriggerSnooze(delta) {
 
 // Sound Synthesis via Web Audio API
 function getAudioContext() {
-  if (!audioCtx) {
+  if (!audioCtx || audioCtx.state === "closed") {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     audioOutput = null;
   }
-  if (audioCtx.state === "suspended") {
-    audioCtx.resume();
+  if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
+    audioCtx.resume().catch(() => {});
   }
   return audioCtx;
 }
@@ -790,10 +916,29 @@ function getAudioOutput() {
   return { ctx, out: audioOutput };
 }
 
-// 1. Calm, Resonant Two-Tone Theater Chime (High-Projection Envelope)
-function playChimeBeep() {
+function scheduleWithAudioOutput(scheduleFn) {
   try {
     const { ctx, out } = getAudioOutput();
+    if (ctx.state === "running") {
+      scheduleFn(ctx, out);
+    } else {
+      ctx
+        .resume()
+        .then(() => {
+          scheduleFn(ctx, out);
+        })
+        .catch((e) => {
+          console.warn("Audio resume blocked or failed:", e);
+        });
+    }
+  } catch (e) {
+    console.warn("Audio playback not supported or blocked by browser:", e);
+  }
+}
+
+// 1. Calm, Resonant Two-Tone Theater Chime (High-Projection Envelope)
+function playChimeBeep() {
+  scheduleWithAudioOutput((ctx, out) => {
     const t = ctx.currentTime;
 
     // First bell: G5 (783.99Hz) + warm triangle body for speaker projection
@@ -847,15 +992,12 @@ function playChimeBeep() {
     bodyGain2.connect(out);
     body2.start(t + 0.18);
     body2.stop(t + 0.88);
-  } catch (e) {
-    console.warn("Audio playback not supported or blocked by browser:", e);
-  }
+  });
 }
 
 // 2. Rhythmic Pulsating Beacon (3 strong pulses with harmonic warmth)
 function playPulseBeep() {
-  try {
-    const { ctx, out } = getAudioOutput();
+  scheduleWithAudioOutput((ctx, out) => {
     const t = ctx.currentTime;
 
     const pulseCount = 3;
@@ -897,12 +1039,11 @@ function playPulseBeep() {
       overtone.start(pStart);
       overtone.stop(pEnd + 0.05);
     }
-  } catch (e) {
-    console.warn("Pulse playback error:", e);
-  }
+  });
 }
 
 function playSingleSound(soundType) {
+  lastChimePlayedAtMs = Date.now();
   const sound = soundType || defaultSound;
   if (sound === "pulse") {
     playPulseBeep();
@@ -912,15 +1053,21 @@ function playSingleSound(soundType) {
 }
 
 function startChime(soundType) {
+  stopChime();
   const sound = soundType || (activeTriggerAlarm && activeTriggerAlarm.sound) || defaultSound;
+  activeChimeSound = sound;
+  isChimeRinging = true;
   playSingleSound(sound);
-  if (!chimeInterval) {
-    const loopInterval = sound === "pulse" ? 1300 : 1400;
-    chimeInterval = setInterval(() => playSingleSound(sound), loopInterval);
-  }
+  const loopInterval = sound === "pulse" ? 1300 : 1400;
+  chimeInterval = setInterval(() => {
+    if (isChimeRinging) {
+      playSingleSound(activeChimeSound);
+    }
+  }, loopInterval);
 }
 
 function stopChime() {
+  isChimeRinging = false;
   if (chimeInterval) {
     clearInterval(chimeInterval);
     chimeInterval = null;
@@ -1069,6 +1216,7 @@ function snoozeCurrentAlarm() {
       alarms[idx].alert_time = newTime;
       alarms[idx].is_enabled = true;
       alarms[idx].updated_at = new Date().toISOString();
+      syncAlarmTriggerEligibility(alarms[idx], Date.now());
       saveAlarms();
       renderAlarms();
     }
