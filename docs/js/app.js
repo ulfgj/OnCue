@@ -2,6 +2,7 @@
 const STORAGE_KEY = "oncue_cues_data";
 let alarms = [];
 let audioCtx = null;
+let audioOutput = null;
 let chimeInterval = null;
 let activeTriggerAlarm = null;
 let selectedLeadMinutes = null;
@@ -761,6 +762,7 @@ function adjustTriggerSnooze(delta) {
 function getAudioContext() {
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioOutput = null;
   }
   if (audioCtx.state === "suspended") {
     audioCtx.resume();
@@ -768,48 +770,96 @@ function getAudioContext() {
   return audioCtx;
 }
 
-// 1. Calm, Resonant Two-Tone Theater Chime
+function getAudioOutput() {
+  const ctx = getAudioContext();
+  if (!audioOutput) {
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(1.15, ctx.currentTime);
+
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.setValueAtTime(-2, ctx.currentTime);
+    limiter.knee.setValueAtTime(6, ctx.currentTime);
+    limiter.ratio.setValueAtTime(12, ctx.currentTime);
+    limiter.attack.setValueAtTime(0.003, ctx.currentTime);
+    limiter.release.setValueAtTime(0.15, ctx.currentTime);
+
+    masterGain.connect(limiter);
+    limiter.connect(ctx.destination);
+    audioOutput = masterGain;
+  }
+  return { ctx, out: audioOutput };
+}
+
+// 1. Calm, Resonant Two-Tone Theater Chime (High-Projection Envelope)
 function playChimeBeep() {
   try {
-    const ctx = getAudioContext();
+    const { ctx, out } = getAudioOutput();
     const t = ctx.currentTime;
 
-    // First bell: G5 (783.99Hz)
+    // First bell: G5 (783.99Hz) + warm triangle body for speaker projection
     const osc1 = ctx.createOscillator();
     const gain1 = ctx.createGain();
     osc1.type = "sine";
     osc1.frequency.setValueAtTime(783.99, t);
-    gain1.gain.setValueAtTime(0.22, t);
-    gain1.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
+    gain1.gain.setValueAtTime(0.001, t);
+    gain1.gain.linearRampToValueAtTime(0.78, t + 0.015);
+    gain1.gain.linearRampToValueAtTime(0.52, t + 0.16);
+    gain1.gain.exponentialRampToValueAtTime(0.001, t + 0.72);
     osc1.connect(gain1);
-    gain1.connect(ctx.destination);
+    gain1.connect(out);
     osc1.start(t);
-    osc1.stop(t + 0.65);
+    osc1.stop(t + 0.75);
+
+    const body1 = ctx.createOscillator();
+    const bodyGain1 = ctx.createGain();
+    body1.type = "triangle";
+    body1.frequency.setValueAtTime(783.99, t);
+    bodyGain1.gain.setValueAtTime(0.001, t);
+    bodyGain1.gain.linearRampToValueAtTime(0.24, t + 0.015);
+    bodyGain1.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+    body1.connect(bodyGain1);
+    bodyGain1.connect(out);
+    body1.start(t);
+    body1.stop(t + 0.58);
 
     // Second bell: C6 (1046.5Hz)
     const osc2 = ctx.createOscillator();
     const gain2 = ctx.createGain();
     osc2.type = "sine";
     osc2.frequency.setValueAtTime(1046.5, t + 0.18);
-    gain2.gain.setValueAtTime(0.25, t + 0.18);
-    gain2.gain.exponentialRampToValueAtTime(0.001, t + 0.95);
+    gain2.gain.setValueAtTime(0.001, t + 0.18);
+    gain2.gain.linearRampToValueAtTime(0.88, t + 0.195);
+    gain2.gain.linearRampToValueAtTime(0.58, t + 0.38);
+    gain2.gain.exponentialRampToValueAtTime(0.001, t + 1.10);
     osc2.connect(gain2);
-    gain2.connect(ctx.destination);
+    gain2.connect(out);
     osc2.start(t + 0.18);
-    osc2.stop(t + 1.0);
+    osc2.stop(t + 1.15);
+
+    const body2 = ctx.createOscillator();
+    const bodyGain2 = ctx.createGain();
+    body2.type = "triangle";
+    body2.frequency.setValueAtTime(1046.5, t + 0.18);
+    bodyGain2.gain.setValueAtTime(0.001, t + 0.18);
+    bodyGain2.gain.linearRampToValueAtTime(0.26, t + 0.195);
+    bodyGain2.gain.exponentialRampToValueAtTime(0.001, t + 0.85);
+    body2.connect(bodyGain2);
+    bodyGain2.connect(out);
+    body2.start(t + 0.18);
+    body2.stop(t + 0.88);
   } catch (e) {
     console.warn("Audio playback not supported or blocked by browser:", e);
   }
 }
 
-// 2. Rhythmic Pulsating Beacon (3 smooth pulses with soft harmonic warmth)
+// 2. Rhythmic Pulsating Beacon (3 strong pulses with harmonic warmth)
 function playPulseBeep() {
   try {
-    const ctx = getAudioContext();
+    const { ctx, out } = getAudioOutput();
     const t = ctx.currentTime;
 
     const pulseCount = 3;
-    const pulseDuration = 0.22;
+    const pulseDuration = 0.24;
     const pulseInterval = 0.32;
     const baseFreq = 523.25; // C5 warm anchor
 
@@ -824,11 +874,12 @@ function playPulseBeep() {
       osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.04, pEnd);
 
       gain.gain.setValueAtTime(0.0001, pStart);
-      gain.gain.linearRampToValueAtTime(0.26, pStart + 0.04);
+      gain.gain.linearRampToValueAtTime(0.78, pStart + 0.03);
+      gain.gain.linearRampToValueAtTime(0.72, pStart + 0.11);
       gain.gain.exponentialRampToValueAtTime(0.0001, pEnd);
 
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(out);
       osc.start(pStart);
       osc.stop(pEnd + 0.05);
 
@@ -837,11 +888,12 @@ function playPulseBeep() {
       overtone.type = "sine";
       overtone.frequency.setValueAtTime(baseFreq * 1.5, pStart); // G5 5th
       overGain.gain.setValueAtTime(0.0001, pStart);
-      overGain.gain.linearRampToValueAtTime(0.08, pStart + 0.04);
+      overGain.gain.linearRampToValueAtTime(0.26, pStart + 0.03);
+      overGain.gain.linearRampToValueAtTime(0.22, pStart + 0.11);
       overGain.gain.exponentialRampToValueAtTime(0.0001, pEnd);
 
       overtone.connect(overGain);
-      overGain.connect(ctx.destination);
+      overGain.connect(out);
       overtone.start(pStart);
       overtone.stop(pEnd + 0.05);
     }
