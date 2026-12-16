@@ -366,7 +366,7 @@ function renderAlarms() {
             </span>
           </div>
 
-          <div class="alarm-notes ${!hasNotes ? 'empty' : ''}">${hasNotes ? escapeHtml(alarm.notes) : 'No context brief provided.'}</div>
+          ${hasNotes ? `<div class="alarm-notes">${escapeHtml(alarm.notes)}</div>` : ''}
 
           <div class="card-actions">
             <button class="btn btn-secondary btn-sm" onclick="openAlarmModal(${alarm.id})">✏️ Edit</button>
@@ -404,7 +404,7 @@ function renderAlarms() {
               <span title="Sound: ${getSoundTitle(alarm.sound)}">${getSoundIcon(alarm.sound)}</span>
               ${escapeHtml(alarm.title || "Cue")}
             </div>
-            ${hasNotes ? `<div class="cue-row-notes" title="${escapeHtml(alarm.notes)}">${escapeHtml(alarm.notes)}</div>` : '<div class="cue-row-notes" style="font-style: italic;">No context brief</div>'}
+            ${hasNotes ? `<div class="cue-row-notes" title="${escapeHtml(alarm.notes)}">${escapeHtml(alarm.notes)}</div>` : ''}
           </td>
           <td class="td-countdown">
             <span class="countdown-val ${isImminent ? 'imminent' : ''} ${isPassed ? 'passed-val' : (!alarm.is_enabled ? 'paused-val' : '')}">
@@ -965,7 +965,15 @@ function triggerAlarm(alarm) {
     }
   }
   if (titleDisplay) titleDisplay.textContent = alarm.title || "Cue";
-  if (notesDisplay) notesDisplay.textContent = alarm.notes || "No context brief provided.";
+  if (notesDisplay) {
+    if (alarm.notes && alarm.notes.trim()) {
+      notesDisplay.textContent = alarm.notes;
+      notesDisplay.style.display = "block";
+    } else {
+      notesDisplay.textContent = "";
+      notesDisplay.style.display = "none";
+    }
+  }
 
   if (modal) modal.style.display = "flex";
 
